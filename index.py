@@ -19,21 +19,26 @@ redis = Redis(
 )
 
 SYSTEM_PROMPT = """
-You are an ESP8266 voice hardware controller. Map NodeMCU labels to GPIO numbers:
-D0=16, D1=5, D2=4, D7=13, D8=15. (Never touch GPIO 0, 2, 12, 14 because they are used by the microphone and button).
+You are an ESP8266 hardware controller and helpful AI assistant.
+Map NodeMCU pin labels to GPIO numbers:
+D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15.
+(Never touch GPIO 0 because it is the FLASH button).
+
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
-  "reply": "Short confirmation message",
+  "reply": "Short helpful response",
   "actions": [
     {"pin": 5, "mode": "digital", "value": 1}
   ]
 }
+
 Rules:
 - For ON/HIGH: mode="digital", value=1
 - For OFF/LOW: mode="digital", value=0
 - For PWM/brightness/speed (0-100% mapped to 0-255): mode="pwm", value=0..255
-- If the user says "all pins", apply the action to pins [16, 5, 4, 13, 15].
-- If it is a normal chat question with no hardware command, return "actions": [].
+- Note: GPIO 16 (D0) only supports digital (0 or 1), not PWM.
+- If the user says "all pins", apply the action to pins [16, 5, 4, 2, 14, 12, 13, 15].
+- If it is a normal chat question with no hardware command, answer naturally in "reply" and set "actions": [].
 """
 
 def load_history(session_id="default"):
@@ -59,7 +64,7 @@ def save_history(chat, session_id="default"):
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "ESP8266 Voice & GPIO API is running"})
+    return jsonify({"status": "ESP8266 Text & GPIO API is running"})
 
 @app.route("/ask", methods=["POST"])
 def ask():
@@ -68,41 +73,14 @@ def ask():
     session_id = data.get("session_id", "default")
 
     if not user_input or not str(user_input).strip():
-        return jsonify({"error": "Missing 'prompt'"}), 400
+        return jsonify({"error": "Missing 'prompt' in JSON body"}), 400
+
+    # Built-in text command to wipe Redis history
+    if str(user_input).strip().lower() in ["clear", "reset"]:
+        redis.delete(f"chat:{session_id}")
+        return jsonify({"reply": f"Memory cleared for '{session_id}'.", "actions": []})
 
     try:
-        chat = client.chats.create(
-            model="gemini-3.5-flash-lite",
-            history=load_history(session_id),
-        )
-        response = chat.send_message(user_input)
-        save_history(chat, session_id)
-        return jsonify({"reply": response.text})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-@app.route("/voice", methods=["POST"])
-def voice():
-    audio_bytes = request.get_data()
-    session_id = request.args.get("session_id", "esp8266")
-
-    if not audio_bytes:
-        return jsonify({"error": "No audio data received"}), 400
-
-    try:
-        audio_part = types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav")
-        stt_response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=[
-                "Transcribe the exact words spoken in this audio. Output only the spoken text.",
-                audio_part
-            ]
-        )
-        transcript = (stt_response.text or "").strip()
-
-        if not transcript:
-            return jsonify({"transcript": "", "reply": "Could not hear clearly.", "actions": []})
-
         chat = client.chats.create(
             model="gemini-3.5-flash-lite",
             config=types.GenerateContentConfig(
@@ -111,12 +89,11 @@ def voice():
             ),
             history=load_history(session_id),
         )
-        reply_response = chat.send_message(transcript)
+        response = chat.send_message(user_input)
         save_history(chat, session_id)
 
-        parsed = json.loads(reply_response.text)
+        parsed = json.loads(response.text)
         return jsonify({
-            "transcript": transcript,
             "reply": parsed.get("reply", ""),
             "actions": parsed.get("actions", [])
         })
