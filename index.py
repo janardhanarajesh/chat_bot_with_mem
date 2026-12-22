@@ -13,7 +13,10 @@ app = Flask(__name__)
 CORS(app)
 
 client = genai.Client()
-redis = Redis.from_env()  # Automatically reads KV_REST_API_URL & KV_REST_API_TOKEN
+redis = Redis(
+    url=os.environ.get("KV_REST_API_URL"),
+    token=os.environ.get("KV_REST_API_TOKEN"),
+) # Automatically reads KV_REST_API_URL & KV_REST_API_TOKEN
 
 def load_history(session_id="default"):
     raw = redis.get(f"chat:{session_id}")
