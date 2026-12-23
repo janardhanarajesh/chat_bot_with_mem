@@ -18,12 +18,26 @@ redis = Redis(
     token=os.environ.get("KV_REST_API_TOKEN"),
 )
 
+PIN_MAP = {
+    "D0": 16, "16": 16,
+    "D1": 5,  "5": 5,
+    "D2": 4,  "4": 4,
+    "D4": 2,  "2": 2,
+    "A0": 17, "17": 17,
+}
+
+def normalize_pin(val):
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        return PIN_MAP.get(val.strip().upper(), -1)
+    return -1
+
 SYSTEM_PROMPT = """
 You are a universal ESP8266 programmable firmware compiler and helpful AI assistant.
 Pin mapping on NodeMCU ESP8266:
-- General-purpose Digital / PWM / Servo / Sensor pins: D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15 (Never touch GPIO 0; D0/16 cannot do PWM or Servo).
-- When INMP441 I2S microphone is connected: D5(14)=WS, D6(12)=SD, D7(13)=SCK are reserved for audio input; NEVER assign outputs or sensors to pins 14, 12, or 13. Use free pins D0(16), D1(5), D2(4), D4(2), D8(15), and A0(17).
-- Analog input pin: A0=17 (reads 0 to 1023).
+- Available free pins while INMP441 I2S mic is active: D0=16, D1=5, D2=4, D4=2, and analog A0=17.
+- NEVER use D5(14), D6(12), D7(13), or D8(15) because ESP8266 I2S hardware locks those pins. Never touch GPIO 0. D0(16) supports digital HIGH/LOW only (no PWM or Servo).
 
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
@@ -44,20 +58,19 @@ Always respond ONLY with valid JSON in this exact format (no markdown backticks)
 }
 
 Rules for compiling ANY command into JSON:
-1. "reads": List of immediate sensor/pin reads requested right now:
+1. CRITICAL: Every "pin", "trig", and "echo" value MUST be a JSON integer GPIO number (16, 5, 4, 2, or 17), NEVER a string like "D1" or "5".
+2. "reads": List of immediate sensor/pin reads requested right now:
    - Digital pin: {"type": "digital", "pin": GPIO_NUM}
    - Analog A0: {"type": "analog", "pin": 17}
    - DHT11 temp/humidity: {"type": "dht11", "pin": DATA_GPIO}
    - Ultrasonic distance (cm): {"type": "ultrasonic", "trig": TRIG_GPIO, "echo": ECHO_GPIO}
-   - RFID card scan: {"type": "rfid"}
-2. "condition": null if unconditional, OR a dynamic trigger object:
+3. "condition": null if unconditional, OR a dynamic trigger object:
    - Digital: {"type": "digital", "pin": GPIO_NUM, "op": "==", "value": 0 or 1}
    - Analog A0: {"type": "analog", "pin": 17, "op": ">" or "<", "value": 0..1023}
    - DHT11 temp (°C): {"type": "dht_temp", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
    - DHT11 humidity (%): {"type": "dht_hum", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
    - Ultrasonic (cm): {"type": "ultrasonic", "trig": TRIG_GPIO, "echo": ECHO_GPIO, "op": "<" or ">", "value": NUM}
-   - RFID scan: {"type": "rfid", "uid": "ANY"} (or uppercase hex UID without spaces like "A1B2C3D4" if user specifies a card ID)
-3. "steps": Array of sequential stages (up to 32 steps):
+4. "steps": Array of sequential stages (up to 32 steps):
    - "wait": delay in milliseconds per repeat (e.g., 100).
    - "repeat": how many times to repeat this step before moving to the next step (default 1).
      * Blink math rule: To blink a pin for T seconds at D ms delay, set mode="toggle", wait=D, repeat=int((T*1000)/D), and add a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 before starting the next pin.
@@ -66,10 +79,10 @@ Rules for compiling ANY command into JSON:
      * mode="pwm": value=0..255 (brightness/speed)
      * mode="toggle": flips pin state each repeat
      * mode="servo": value=0..180 (servo angle in degrees)
-4. "repeat_program": true if the whole sequence loops forever; false if it runs once (or once per condition trigger).
-5. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 15] to digital value=0.
-6. For normal chat questions: answer naturally in "reply", reads=[], condition=null, repeat_program=false, steps=[].
-7. For audio input: transcribe the spoken words accurately into "transcript" (fixing phonetic pin names like "D one" -> "D1", "A zero" -> "A0"), then compile the command normally. If the audio is silent or unintelligible, set "transcript": "", "reply": "Didn't catch that.", and leave all actions empty.
+5. "repeat_program": true if the whole sequence loops forever; false if it runs once (or once per condition trigger).
+6. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2] to digital value=0.
+7. For normal chat questions: answer naturally in "reply", reads=[], condition=null, repeat_program=false, steps=[].
+8. For audio input: transcribe the spoken words accurately into "transcript" (fixing phonetic pin names like "D one" -> "D1", "A zero" -> "A0"), then compile the command normally. If the audio is silent or unintelligible, set "transcript": "", "reply": "Didn't catch that.", and leave all actions empty.
 """
 
 def load_history(session_id="default"):
@@ -85,15 +98,19 @@ def load_history(session_id="default"):
         for item in raw_data
     ]
 
-def save_history(chat, session_id="default"):
+def save_history(chat, session_id="default", voice_transcript=""):
     serialized = []
-    for msg in chat.get_history():
+    history = chat.get_history()
+    for i, msg in enumerate(history):
         text_parts = [part.text for part in msg.parts if part.text]
+        # Store the actual spoken words instead of the generic transcription prompt
+        if i == len(history) - 2 and msg.role == "user" and voice_transcript:
+            text_parts = [voice_transcript]
         if text_parts:
             serialized.append({"role": msg.role, "parts": text_parts})
     redis.set(f"chat:{session_id}", json.dumps(serialized[-20:]))
 
-def run_ai_pipeline(message_content, session_id="default"):
+def run_ai_pipeline(message_content, session_id="default", is_voice=False):
     chat = client.chats.create(
         model="gemini-3.5-flash-lite",
         config=types.GenerateContentConfig(
@@ -103,16 +120,45 @@ def run_ai_pipeline(message_content, session_id="default"):
         history=load_history(session_id),
     )
     response = chat.send_message(message_content)
-    save_history(chat, session_id)
 
-    parsed = json.loads(response.text)
+    raw_text = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    parsed = json.loads(raw_text)
+    transcript = parsed.get("transcript", "").strip()
+
+    # Only save to Redis if text input OR valid non-empty voice transcript
+    if not is_voice or transcript:
+        save_history(chat, session_id, voice_transcript=transcript if is_voice else "")
+
+    reads = parsed.get("reads") or []
+    for r in reads:
+        if "pin" in r:
+            r["pin"] = normalize_pin(r["pin"])
+        if "trig" in r:
+            r["trig"] = normalize_pin(r["trig"])
+        if "echo" in r:
+            r["echo"] = normalize_pin(r["echo"])
+
+    cond = parsed.get("condition")
+    if isinstance(cond, dict):
+        if "pin" in cond:
+            cond["pin"] = normalize_pin(cond["pin"])
+        if "trig" in cond:
+            cond["trig"] = normalize_pin(cond["trig"])
+        if "echo" in cond:
+            cond["echo"] = normalize_pin(cond["echo"])
+
+    steps = parsed.get("steps") or []
+    for step in steps:
+        for act in step.get("actions") or []:
+            act["pin"] = normalize_pin(act.get("pin"))
+
     return {
-        "transcript": parsed.get("transcript", ""),
+        "transcript": transcript,
         "reply": parsed.get("reply", ""),
-        "reads": parsed.get("reads", []),
-        "condition": parsed.get("condition"),
+        "reads": reads,
+        "condition": cond,
         "repeat_program": parsed.get("repeat_program", False),
-        "steps": parsed.get("steps", [])
+        "steps": steps
     }
 
 @app.route("/", methods=["GET"])
@@ -131,6 +177,7 @@ def ask():
     if str(user_input).strip().lower() in ["clear", "reset"]:
         redis.delete(f"chat:{session_id}")
         return jsonify({
+            "transcript": "",
             "reply": f"Memory cleared for '{session_id}'.",
             "reads": [],
             "condition": None,
@@ -139,7 +186,7 @@ def ask():
         })
 
     try:
-        return jsonify(run_ai_pipeline(user_input, session_id))
+        return jsonify(run_ai_pipeline(user_input, session_id, is_voice=False))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -159,9 +206,8 @@ def voice():
         prompt_part = types.Part.from_text(
             text="Transcribe this voice command and compile the ESP8266 JSON action."
         )
-        result = run_ai_pipeline([audio_part, prompt_part], session_id)
+        result = run_ai_pipeline([audio_part, prompt_part], session_id, is_voice=True)
 
-        # Support voice-triggered memory reset ("clear" / "reset")
         if result["transcript"].strip().lower().rstrip(".") in ["clear", "reset", "clear memory"]:
             redis.delete(f"chat:{session_id}")
             result["reply"] = f"Memory cleared for '{session_id}'."
@@ -169,6 +215,21 @@ def voice():
         return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+@app.route("/history", methods=["GET"])
+def get_history():
+    session_id = request.args.get("session_id", "esp8266")
+    try:
+        raw = redis.get(f"chat:{session_id}")
+        items = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        return jsonify({
+            "redis_connected": True,
+            "session_id": session_id,
+            "saved_messages": len(items),
+            "history": items
+        })
+    except Exception as e:
+        return jsonify({"redis_connected": False, "error": str(e)}), 500
 
 @app.route("/reset", methods=["POST"])
 def reset():
