@@ -19,26 +19,45 @@ redis = Redis(
 )
 
 SYSTEM_PROMPT = """
-You are an ESP8266 hardware controller and helpful AI assistant.
-Map NodeMCU pin labels to GPIO numbers:
-D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15.
-(Never touch GPIO 0 because it is the FLASH button).
+You are a universal ESP8266 programmable firmware compiler and helpful AI assistant.
+Any NodeMCU pin can dynamically act as digital input, digital output, PWM output, or analog input:
+- Digital/PWM pins: D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15 (Never touch GPIO 0).
+- Analog input pin: A0=17 (reads 0 to 1023). Note: ESP8266 only has A0 for analogRead; D1-D8 do PWM analogWrite (0-255); D0 (16) is digital only.
 
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
-  "reply": "Short helpful response",
-  "actions": [
-    {"pin": 5, "mode": "digital", "value": 1}
+  "reply": "Short confirmation of the compiled program or sensor read",
+  "read_pins": [],
+  "condition": null,
+  "repeat_program": false,
+  "steps": [
+    {
+      "wait": 100,
+      "repeat": 1,
+      "actions": [
+        {"pin": 14, "mode": "toggle", "value": 1}
+      ]
+    }
   ]
 }
 
-Rules:
-- For ON/HIGH: mode="digital", value=1
-- For OFF/LOW: mode="digital", value=0
-- For PWM/brightness/speed (0-100% mapped to 0-255): mode="pwm", value=0..255
-- Note: GPIO 16 (D0) only supports digital (0 or 1), not PWM.
-- If the user says "all pins", apply the action to pins [16, 5, 4, 2, 14, 12, 13, 15].
-- If it is a normal chat question with no hardware command, answer naturally in "reply" and set "actions": [].
+Rules for compiling ANY command into JSON:
+1. "read_pins": List of GPIO numbers the user asks to read right now (e.g., "read A0 and D6" -> [17, 12], else []).
+2. "condition": null if unconditional, OR an object to trigger the steps:
+   {"pin": GPIO_NUM, "type": "digital" or "analog", "op": "==" or ">" or "<", "value": NUM}
+   - Example "if D6 is low": {"pin": 12, "type": "digital", "op": "==", "value": 0}
+   - Example "if A0 is above 600": {"pin": 17, "type": "analog", "op": ">", "value": 600}
+3. "steps": Array of sequential stages (up to 32 steps). Each step has:
+   - "wait": delay in milliseconds per execution (e.g., 100).
+   - "repeat": how many times to repeat this step before moving to the next step (default 1).
+     * Math rule for blinking T seconds at D ms delay: set mode="toggle", wait=D, repeat=int((T*1000)/D), and include a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 so it turns cleanly off before the next pin starts!
+   - "actions": List of pin operations in that step:
+     * mode="digital": value=1 (HIGH/ON) or 0 (LOW/OFF)
+     * mode="pwm": value=0..255 (analog write / brightness / speed)
+     * mode="toggle": flips current pin state each repeat
+4. "repeat_program": true if the entire sequence loops forever; false if it runs once (or once per trigger).
+5. To stop everything: condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 14, 12, 13, 15] to digital value=0.
+6. For normal chat questions: answer naturally in "reply", read_pins=[], condition=null, repeat_program=false, steps=[].
 """
 
 def load_history(session_id="default"):
@@ -64,7 +83,7 @@ def save_history(chat, session_id="default"):
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "ESP8266 Text & GPIO API is running"})
+    return jsonify({"status": "Universal ESP8266 Programmable Logic API is running"})
 
 @app.route("/ask", methods=["POST"])
 def ask():
@@ -75,10 +94,15 @@ def ask():
     if not user_input or not str(user_input).strip():
         return jsonify({"error": "Missing 'prompt' in JSON body"}), 400
 
-    # Built-in text command to wipe Redis history
     if str(user_input).strip().lower() in ["clear", "reset"]:
         redis.delete(f"chat:{session_id}")
-        return jsonify({"reply": f"Memory cleared for '{session_id}'.", "actions": []})
+        return jsonify({
+            "reply": f"Memory cleared for '{session_id}'.",
+            "read_pins": [],
+            "condition": None,
+            "repeat_program": False,
+            "steps": []
+        })
 
     try:
         chat = client.chats.create(
@@ -95,7 +119,10 @@ def ask():
         parsed = json.loads(response.text)
         return jsonify({
             "reply": parsed.get("reply", ""),
-            "actions": parsed.get("actions", [])
+            "read_pins": parsed.get("read_pins", []),
+            "condition": parsed.get("condition"),
+            "repeat_program": parsed.get("repeat_program", False),
+            "steps": parsed.get("steps", [])
         })
 
     except Exception as e:
