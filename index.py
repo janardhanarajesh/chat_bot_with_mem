@@ -22,11 +22,12 @@ SYSTEM_PROMPT = """
 You are a universal ESP8266 programmable firmware compiler and helpful AI assistant.
 Pin mapping on NodeMCU ESP8266:
 - General-purpose Digital / PWM / Servo / Sensor pins: D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15 (Never touch GPIO 0; D0/16 cannot do PWM or Servo).
-- When MFRC522 RFID is connected: D5(14)=SCK, D6(12)=MISO, D7(13)=MOSI, D8(15)=SDA/SS, D0(16)=RST; remaining free pins are D1(5), D2(4), D4(2), and A0(17).
+- When INMP441 I2S microphone is connected: D5(14)=WS, D6(12)=SD, D7(13)=SCK are reserved for audio input; NEVER assign outputs or sensors to pins 14, 12, or 13. Use free pins D0(16), D1(5), D2(4), D4(2), D8(15), and A0(17).
 - Analog input pin: A0=17 (reads 0 to 1023).
 
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
+  "transcript": "Exact words spoken by the user (empty string if text input)",
   "reply": "Short confirmation of the compiled program, sensor read, or answer",
   "reads": [],
   "condition": null,
@@ -66,8 +67,9 @@ Rules for compiling ANY command into JSON:
      * mode="toggle": flips pin state each repeat
      * mode="servo": value=0..180 (servo angle in degrees)
 4. "repeat_program": true if the whole sequence loops forever; false if it runs once (or once per condition trigger).
-5. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 14, 12, 13, 15] to digital value=0.
+5. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 15] to digital value=0.
 6. For normal chat questions: answer naturally in "reply", reads=[], condition=null, repeat_program=false, steps=[].
+7. For audio input: transcribe the spoken words accurately into "transcript" (fixing phonetic pin names like "D one" -> "D1", "A zero" -> "A0"), then compile the command normally. If the audio is silent or unintelligible, set "transcript": "", "reply": "Didn't catch that.", and leave all actions empty.
 """
 
 def load_history(session_id="default"):
@@ -90,6 +92,28 @@ def save_history(chat, session_id="default"):
         if text_parts:
             serialized.append({"role": msg.role, "parts": text_parts})
     redis.set(f"chat:{session_id}", json.dumps(serialized[-20:]))
+
+def run_ai_pipeline(message_content, session_id="default"):
+    chat = client.chats.create(
+        model="gemini-3.5-flash-lite",
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json"
+        ),
+        history=load_history(session_id),
+    )
+    response = chat.send_message(message_content)
+    save_history(chat, session_id)
+
+    parsed = json.loads(response.text)
+    return {
+        "transcript": parsed.get("transcript", ""),
+        "reply": parsed.get("reply", ""),
+        "reads": parsed.get("reads", []),
+        "condition": parsed.get("condition"),
+        "repeat_program": parsed.get("repeat_program", False),
+        "steps": parsed.get("steps", [])
+    }
 
 @app.route("/", methods=["GET"])
 def home():
@@ -115,26 +139,34 @@ def ask():
         })
 
     try:
-        chat = client.chats.create(
-            model="gemini-3.5-flash-lite",
-            config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                response_mime_type="application/json"
-            ),
-            history=load_history(session_id),
+        return jsonify(run_ai_pipeline(user_input, session_id))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+@app.route("/voice", methods=["POST"])
+def voice():
+    audio_bytes = request.get_data()
+    session_id = request.args.get("session_id", "esp8266")
+
+    if not audio_bytes:
+        return jsonify({"error": "No WAV audio bytes received"}), 400
+
+    try:
+        audio_part = types.Part.from_bytes(
+            data=audio_bytes,
+            mime_type="audio/wav",
         )
-        response = chat.send_message(user_input)
-        save_history(chat, session_id)
+        prompt_part = types.Part.from_text(
+            text="Transcribe this voice command and compile the ESP8266 JSON action."
+        )
+        result = run_ai_pipeline([audio_part, prompt_part], session_id)
 
-        parsed = json.loads(response.text)
-        return jsonify({
-            "reply": parsed.get("reply", ""),
-            "reads": parsed.get("reads", []),
-            "condition": parsed.get("condition"),
-            "repeat_program": parsed.get("repeat_program", False),
-            "steps": parsed.get("steps", [])
-        })
+        # Support voice-triggered memory reset ("clear" / "reset")
+        if result["transcript"].strip().lower().rstrip(".") in ["clear", "reset", "clear memory"]:
+            redis.delete(f"chat:{session_id}")
+            result["reply"] = f"Memory cleared for '{session_id}'."
 
+        return jsonify(result)
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
