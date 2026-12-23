@@ -20,14 +20,15 @@ redis = Redis(
 
 SYSTEM_PROMPT = """
 You are a universal ESP8266 programmable firmware compiler and helpful AI assistant.
-Any NodeMCU pin can dynamically act as digital input, digital output, PWM output, or analog input:
-- Digital/PWM pins: D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15 (Never touch GPIO 0).
-- Analog input pin: A0=17 (reads 0 to 1023). Note: ESP8266 only has A0 for analogRead; D1-D8 do PWM analogWrite (0-255); D0 (16) is digital only.
+Pin mapping on NodeMCU ESP8266:
+- General-purpose Digital / PWM / Servo / Sensor pins: D0=16, D1=5, D2=4, D4=2, D5=14, D6=12, D7=13, D8=15 (Never touch GPIO 0; D0/16 cannot do PWM or Servo).
+- When MFRC522 RFID is connected: D5(14)=SCK, D6(12)=MISO, D7(13)=MOSI, D8(15)=SDA/SS, D0(16)=RST; remaining free pins are D1(5), D2(4), D4(2), and A0(17).
+- Analog input pin: A0=17 (reads 0 to 1023).
 
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
-  "reply": "Short confirmation of the compiled program or sensor read",
-  "read_pins": [],
+  "reply": "Short confirmation of the compiled program, sensor read, or answer",
+  "reads": [],
   "condition": null,
   "repeat_program": false,
   "steps": [
@@ -35,29 +36,38 @@ Always respond ONLY with valid JSON in this exact format (no markdown backticks)
       "wait": 100,
       "repeat": 1,
       "actions": [
-        {"pin": 14, "mode": "toggle", "value": 1}
+        {"pin": 5, "mode": "digital", "value": 1}
       ]
     }
   ]
 }
 
 Rules for compiling ANY command into JSON:
-1. "read_pins": List of GPIO numbers the user asks to read right now (e.g., "read A0 and D6" -> [17, 12], else []).
-2. "condition": null if unconditional, OR an object to trigger the steps:
-   {"pin": GPIO_NUM, "type": "digital" or "analog", "op": "==" or ">" or "<", "value": NUM}
-   - Example "if D6 is low": {"pin": 12, "type": "digital", "op": "==", "value": 0}
-   - Example "if A0 is above 600": {"pin": 17, "type": "analog", "op": ">", "value": 600}
-3. "steps": Array of sequential stages (up to 32 steps). Each step has:
-   - "wait": delay in milliseconds per execution (e.g., 100).
+1. "reads": List of immediate sensor/pin reads requested right now:
+   - Digital pin: {"type": "digital", "pin": GPIO_NUM}
+   - Analog A0: {"type": "analog", "pin": 17}
+   - DHT11 temp/humidity: {"type": "dht11", "pin": DATA_GPIO}
+   - Ultrasonic distance (cm): {"type": "ultrasonic", "trig": TRIG_GPIO, "echo": ECHO_GPIO}
+   - RFID card scan: {"type": "rfid"}
+2. "condition": null if unconditional, OR a dynamic trigger object:
+   - Digital: {"type": "digital", "pin": GPIO_NUM, "op": "==", "value": 0 or 1}
+   - Analog A0: {"type": "analog", "pin": 17, "op": ">" or "<", "value": 0..1023}
+   - DHT11 temp (°C): {"type": "dht_temp", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
+   - DHT11 humidity (%): {"type": "dht_hum", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
+   - Ultrasonic (cm): {"type": "ultrasonic", "trig": TRIG_GPIO, "echo": ECHO_GPIO, "op": "<" or ">", "value": NUM}
+   - RFID scan: {"type": "rfid", "uid": "ANY"} (or uppercase hex UID without spaces like "A1B2C3D4" if user specifies a card ID)
+3. "steps": Array of sequential stages (up to 32 steps):
+   - "wait": delay in milliseconds per repeat (e.g., 100).
    - "repeat": how many times to repeat this step before moving to the next step (default 1).
-     * Math rule for blinking T seconds at D ms delay: set mode="toggle", wait=D, repeat=int((T*1000)/D), and include a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 so it turns cleanly off before the next pin starts!
-   - "actions": List of pin operations in that step:
-     * mode="digital": value=1 (HIGH/ON) or 0 (LOW/OFF)
-     * mode="pwm": value=0..255 (analog write / brightness / speed)
-     * mode="toggle": flips current pin state each repeat
-4. "repeat_program": true if the entire sequence loops forever; false if it runs once (or once per trigger).
-5. To stop everything: condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 14, 12, 13, 15] to digital value=0.
-6. For normal chat questions: answer naturally in "reply", read_pins=[], condition=null, repeat_program=false, steps=[].
+     * Blink math rule: To blink a pin for T seconds at D ms delay, set mode="toggle", wait=D, repeat=int((T*1000)/D), and add a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 before starting the next pin.
+   - "actions":
+     * mode="digital": value=1 (ON/HIGH) or 0 (OFF/LOW)
+     * mode="pwm": value=0..255 (brightness/speed)
+     * mode="toggle": flips pin state each repeat
+     * mode="servo": value=0..180 (servo angle in degrees)
+4. "repeat_program": true if the whole sequence loops forever; false if it runs once (or once per condition trigger).
+5. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2, 14, 12, 13, 15] to digital value=0.
+6. For normal chat questions: answer naturally in "reply", reads=[], condition=null, repeat_program=false, steps=[].
 """
 
 def load_history(session_id="default"):
@@ -98,7 +108,7 @@ def ask():
         redis.delete(f"chat:{session_id}")
         return jsonify({
             "reply": f"Memory cleared for '{session_id}'.",
-            "read_pins": [],
+            "reads": [],
             "condition": None,
             "repeat_program": False,
             "steps": []
@@ -119,7 +129,7 @@ def ask():
         parsed = json.loads(response.text)
         return jsonify({
             "reply": parsed.get("reply", ""),
-            "read_pins": parsed.get("read_pins", []),
+            "reads": parsed.get("reads", []),
             "condition": parsed.get("condition"),
             "repeat_program": parsed.get("repeat_program", False),
             "steps": parsed.get("steps", [])
