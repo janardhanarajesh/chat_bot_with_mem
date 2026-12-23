@@ -56,7 +56,7 @@ Rules for compiling ANY command into JSON:
    - DHT11 temp (°C): {"type": "dht_temp", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
    - DHT11 humidity (%): {"type": "dht_hum", "pin": DATA_GPIO, "op": ">" or "<", "value": NUM}
    - Ultrasonic (cm): {"type": "ultrasonic", "trig": TRIG_GPIO, "echo": ECHO_GPIO, "op": "<" or ">", "value": NUM}
-   - RFID scan: {"type": "rfid", "uid": "ANY"} (or uppercase hex UID without spaces like "A1B2C3D4" if user specifies a card ID)
+   - RFID scan: {"type": "rfid", "uid": "ANY"}
 3. "steps": Array of sequential stages (up to 32 steps):
    - "wait": delay in milliseconds per repeat (e.g., 100).
    - "repeat": how many times to repeat this step before moving to the next step (default 1).
@@ -105,7 +105,8 @@ def run_ai_pipeline(message_content, session_id="default"):
     response = chat.send_message(message_content)
     save_history(chat, session_id)
 
-    parsed = json.loads(response.text)
+    raw_text = response.text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    parsed = json.loads(raw_text)
     return {
         "transcript": parsed.get("transcript", ""),
         "reply": parsed.get("reply", ""),
@@ -161,7 +162,6 @@ def voice():
         )
         result = run_ai_pipeline([audio_part, prompt_part], session_id)
 
-        # Support voice-triggered memory reset ("clear" / "reset")
         if result["transcript"].strip().lower().rstrip(".") in ["clear", "reset", "clear memory"]:
             redis.delete(f"chat:{session_id}")
             result["reply"] = f"Memory cleared for '{session_id}'."
