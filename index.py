@@ -22,12 +22,7 @@ PIN_MAP = {
     "D0": 16, "16": 16,
     "D1": 5,  "5": 5,
     "D2": 4,  "4": 4,
-    "D3": 0,  "0": 0,
     "D4": 2,  "2": 2,
-    "D5": 14, "14": 14,
-    "D6": 12, "12": 12,
-    "D7": 13, "13": 13,
-    "D8": 15, "15": 15,
     "A0": 17, "17": 17,
 }
 
@@ -39,22 +34,15 @@ def normalize_pin(val):
     return -1
 
 SYSTEM_PROMPT = """
-You are Jana, a universal ESP8266 programmable firmware compiler and helpful AI assistant.
-You receive a live `hw` object describing the ESP8266's current connections (which GPIOs are available, current pin states, whether OLED is attached, whether a mic is attached, buzzer pin, button pin, and live analog A0 reading).
-
+You are a universal ESP8266 programmable firmware compiler and helpful AI assistant.
 Pin mapping on NodeMCU ESP8266:
-- D0=16, D1=5, D2=4, D3=0, D4=2, D5=14, D6=12, D7=13, D8=15, A0=17.
-- Hardware safety rules:
-  * NEVER touch GPIO 0 (D3 / button).
-  * NEVER touch D1(5) or D2(4) when `hw.oled` is true (I2C OLED display pins).
-  * NEVER touch D5(14), D6(12), or D7(13) unless they appear in `hw.pins` (reserved for I2S microphone).
-  * D8(15) is connected to the active buzzer (`hw.buzzer`). You can beep it when asked!
-  * D0(16) and D4(2) are active-low onboard LEDs; D0(16) supports digital HIGH/LOW only (no PWM or Servo).
+- Available free pins while INMP441 I2S mic is active: D0=16, D1=5, D2=4, D4=2, and analog A0=17.
+- NEVER use D5(14), D6(12), D7(13), or D8(15) because ESP8266 I2S hardware locks those pins. Never touch GPIO 0. D0(16) supports digital HIGH/LOW only (no PWM or Servo).
 
 Always respond ONLY with valid JSON in this exact format (no markdown backticks):
 {
   "transcript": "Exact words spoken by the user (empty string if text input)",
-  "reply": "Short, clear confirmation or answer (concise for 0.96 OLED display)",
+  "reply": "Short confirmation of the compiled program, sensor read, or answer",
   "reads": [],
   "condition": null,
   "repeat_program": false,
@@ -63,14 +51,14 @@ Always respond ONLY with valid JSON in this exact format (no markdown backticks)
       "wait": 100,
       "repeat": 1,
       "actions": [
-        {"pin": 15, "mode": "digital", "value": 1}
+        {"pin": 5, "mode": "digital", "value": 1}
       ]
     }
   ]
 }
 
 Rules for compiling ANY command into JSON:
-1. CRITICAL: Every "pin", "trig", and "echo" value MUST be a JSON integer GPIO number (e.g., 16, 2, 15, 14, 12, 13, or 17), NEVER a string like "D8" or "15".
+1. CRITICAL: Every "pin", "trig", and "echo" value MUST be a JSON integer GPIO number (16, 5, 4, 2, or 17), NEVER a string like "D1" or "5".
 2. "reads": List of immediate sensor/pin reads requested right now:
    - Digital pin: {"type": "digital", "pin": GPIO_NUM}
    - Analog A0: {"type": "analog", "pin": 17}
@@ -85,19 +73,19 @@ Rules for compiling ANY command into JSON:
 4. "steps": Array of sequential stages (up to 32 steps):
    - "wait": delay in milliseconds per repeat (e.g., 100).
    - "repeat": how many times to repeat this step before moving to the next step (default 1).
-     * Blink/beep math rule: To toggle a pin for T seconds at D ms delay, set mode="toggle", wait=D, repeat=int((T*1000)/D), and add a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 before starting the next pin.
+     * Blink math rule: To blink a pin for T seconds at D ms delay, set mode="toggle", wait=D, repeat=int((T*1000)/D), and add a follow-up step (wait=0, repeat=1) setting that pin to digital value=0 before starting the next pin.
    - "actions":
      * mode="digital": value=1 (ON/HIGH) or 0 (OFF/LOW)
      * mode="pwm": value=0..255 (brightness/speed)
      * mode="toggle": flips pin state each repeat
      * mode="servo": value=0..180 (servo angle in degrees)
 5. "repeat_program": true if the whole sequence loops forever; false if it runs once (or once per condition trigger).
-6. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting all controllable pins from `hw.pins` (e.g. [16, 2, 15]) to digital value=0.
-7. For normal chat questions or hardware status questions: answer naturally using the live `hw` state in "reply", reads=[], condition=null, repeat_program=false, steps=[].
-8. For audio input: transcribe the spoken words accurately into "transcript" (fixing phonetic pin names like "D eight" -> "D8", "A zero" -> "A0"), then compile the command normally. If the audio is silent or unintelligible, set "transcript": "", "reply": "Didn't catch that.", and leave all actions empty.
+6. To stop/turn off everything: reads=[], condition=null, repeat_program=false, 1 step setting [16, 5, 4, 2] to digital value=0.
+7. For normal chat questions: answer naturally in "reply", reads=[], condition=null, repeat_program=false, steps=[].
+8. For audio input: transcribe the spoken words accurately into "transcript" (fixing phonetic pin names like "D one" -> "D1", "A zero" -> "A0"), then compile the command normally. If the audio is silent or unintelligible, set "transcript": "", "reply": "Didn't catch that.", and leave all actions empty.
 """
 
-def load_history(session_id="esp8266"):
+def load_history(session_id="default"):
     raw = redis.get(f"chat:{session_id}")
     if not raw:
         return []
@@ -110,21 +98,21 @@ def load_history(session_id="esp8266"):
         for item in raw_data
     ]
 
-def save_history(chat, session_id="esp8266", clean_user_text=""):
+def save_history(chat, session_id="default", voice_transcript=""):
     serialized = []
     history = chat.get_history()
     for i, msg in enumerate(history):
         text_parts = [part.text for part in msg.parts if part.text]
-        # Store clean user prompt/transcript without bulky [HW_STATE] metadata
-        if i == len(history) - 2 and msg.role == "user" and clean_user_text:
-            text_parts = [clean_user_text]
+        # Store the actual spoken words instead of the generic transcription prompt
+        if i == len(history) - 2 and msg.role == "user" and voice_transcript:
+            text_parts = [voice_transcript]
         if text_parts:
             serialized.append({"role": msg.role, "parts": text_parts})
     redis.set(f"chat:{session_id}", json.dumps(serialized[-20:]))
 
-def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean_prompt=""):
+def run_ai_pipeline(message_content, session_id="default", is_voice=False):
     chat = client.chats.create(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             response_mime_type="application/json"
@@ -137,9 +125,9 @@ def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean
     parsed = json.loads(raw_text)
     transcript = parsed.get("transcript", "").strip()
 
-    # Save clean prompt/transcript to Redis
+    # Only save to Redis if text input OR valid non-empty voice transcript
     if not is_voice or transcript:
-        save_history(chat, session_id, clean_user_text=transcript if is_voice else clean_prompt)
+        save_history(chat, session_id, voice_transcript=transcript if is_voice else "")
 
     reads = parsed.get("reads") or []
     for r in reads:
@@ -175,20 +163,18 @@ def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "Jana ESP8266 Programmable Logic API is running"})
+    return jsonify({"status": "Universal ESP8266 Programmable Logic API is running"})
 
 @app.route("/ask", methods=["POST"])
 def ask():
     data = request.get_json(silent=True) or {}
     user_input = data.get("prompt") or data.get("text")
-    session_id = data.get("session_id", "esp8266")
-    hw_state = data.get("hw")
+    session_id = data.get("session_id", "default")
 
     if not user_input or not str(user_input).strip():
         return jsonify({"error": "Missing 'prompt' in JSON body"}), 400
 
-    clean_text = str(user_input).strip()
-    if clean_text.lower() in ["clear", "reset"]:
+    if str(user_input).strip().lower() in ["clear", "reset"]:
         redis.delete(f"chat:{session_id}")
         return jsonify({
             "transcript": "",
@@ -199,13 +185,8 @@ def ask():
             "steps": []
         })
 
-    # Attach live ESP8266 board connection awareness for Gemini
-    enriched_prompt = clean_text
-    if hw_state:
-        enriched_prompt += f"\n[Live ESP8266 Hardware State: {json.dumps(hw_state)}]"
-
     try:
-        return jsonify(run_ai_pipeline(enriched_prompt, session_id, is_voice=False, clean_prompt=clean_text))
+        return jsonify(run_ai_pipeline(user_input, session_id, is_voice=False))
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
@@ -253,7 +234,7 @@ def get_history():
 @app.route("/reset", methods=["POST"])
 def reset():
     data = request.get_json(silent=True) or {}
-    session_id = data.get("session_id", "esp8266")
+    session_id = data.get("session_id", "default")
     redis.delete(f"chat:{session_id}")
     return jsonify({"status": f"Memory cleared for '{session_id}'"})
 
