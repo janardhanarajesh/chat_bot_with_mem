@@ -38,6 +38,28 @@ def normalize_pin(val):
         return PIN_MAP.get(val.strip().upper(), -1)
     return -1
 
+def get_active_model():
+    preferred = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-2.0-flash",
+    ]
+    try:
+        available = [
+            m.name.removeprefix("models/")
+            for m in client.models.list()
+            if "gemini" in m.name and "flash" in m.name
+        ]
+        for p in preferred:
+            if p in available:
+                return p
+        if available:
+            return available[0]
+    except Exception:
+        pass
+    return "gemini-2.5-flash"
+
 SYSTEM_PROMPT = """
 You are Jana, a universal ESP8266 programmable firmware compiler and helpful AI assistant.
 You receive a live `hw` object describing the ESP8266's current connections (available GPIOs, current pin states, whether OLED is attached, whether a mic is attached, buzzer pin, button pin, and live analog A0 reading).
@@ -127,7 +149,6 @@ def save_history(chat, session_id="esp8266", clean_user_text=""):
     history = chat.get_history()
     for i, msg in enumerate(history):
         text_parts = [part.text for part in msg.parts if part.text]
-        # Store clean user prompt/transcript without bulky [HW_STATE] metadata
         if i == len(history) - 2 and msg.role == "user" and clean_user_text:
             text_parts = [clean_user_text]
         if text_parts:
@@ -141,7 +162,7 @@ def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean
         mem_block = "\n\nPERMANENT LONG-TERM MEMORY (Never forget these facts):\n- " + "\n- ".join(saved_facts)
 
     chat = client.chats.create(
-        model="gemini-2.5-flash-lite",
+        model=get_active_model(),
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT + mem_block,
             response_mime_type="application/json"
@@ -154,11 +175,9 @@ def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean
     parsed = json.loads(raw_text)
     transcript = parsed.get("transcript", "").strip()
 
-    # Automatically save permanent facts if spoken via voice ("remember ...")
     if is_voice and transcript.lower().startswith("remember "):
         add_permanent_memory(transcript[9:].strip(), session_id)
 
-    # Save clean prompt/transcript to rolling Redis history
     if not is_voice or transcript:
         save_history(chat, session_id, clean_user_text=transcript if is_voice else clean_prompt)
 
@@ -196,7 +215,10 @@ def run_ai_pipeline(message_content, session_id="esp8266", is_voice=False, clean
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "Jana ESP8266 Programmable Logic API is running"})
+    return jsonify({
+        "status": "Jana ESP8266 Programmable Logic API is running",
+        "active_model": get_active_model()
+    })
 
 @app.route("/ask", methods=["POST"])
 def ask():
@@ -211,7 +233,6 @@ def ask():
     clean_text = str(user_input).strip()
     lower_text = clean_text.lower()
 
-    # Clear rolling chat history only (preserves permanent memory)
     if lower_text in ["clear", "reset"]:
         redis.delete(f"chat:{session_id}")
         return jsonify({
@@ -223,7 +244,6 @@ def ask():
             "steps": []
         })
 
-    # Wipe permanent memory explicitly
     if lower_text in ["forget all", "clear permanent memory"]:
         redis.delete(f"mem:{session_id}")
         return jsonify({
@@ -235,7 +255,6 @@ def ask():
             "steps": []
         })
 
-    # Store permanent fact in Redis
     if lower_text.startswith("remember "):
         fact = clean_text[9:].strip()
         add_permanent_memory(fact, session_id)
@@ -299,6 +318,10 @@ def reset():
     redis.delete(f"chat:{session_id}")
     return jsonify({"status": f"Chat history cleared for '{session_id}'"})
 
+@app.route("/models", methods=["GET"])
+def list_models():
+    names = [m.name for m in client.models.list() if "gemini" in m.name]
+    return jsonify({"available_models": names})
+
 if __name__ == "__main__":
     app.run(debug=True)
-
