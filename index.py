@@ -40,25 +40,30 @@ def normalize_pin(val):
 
 def get_active_model():
     preferred = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3-flash",
+        "gemini-3.0-flash",
+        "gemini-flash-lite-latest",
         "gemini-flash-latest",
-        "gemini-2.0-flash",
     ]
     try:
-        available = [
-            m.name.removeprefix("models/")
-            for m in client.models.list()
-            if "gemini" in m.name and "flash" in m.name
-        ]
+        available = []
+        for m in client.models.list():
+            actions = getattr(m, "supported_actions", None) or []
+            if "gemini" in m.name and (not actions or "generateContent" in actions):
+                available.append(m.name.removeprefix("models/"))
         for p in preferred:
             if p in available:
                 return p
+        for name in available:
+            if "flash" in name and "tts" not in name and "image" not in name:
+                return name
         if available:
             return available[0]
     except Exception:
         pass
-    return "gemini-2.5-flash"
+    return "gemini-3.5-flash-lite"
 
 SYSTEM_PROMPT = """
 You are Jana, a universal ESP8266 programmable firmware compiler and helpful AI assistant.
