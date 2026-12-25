@@ -1,5 +1,5 @@
 flask
 flask-cors
-google-genai
 python-dotenv
+google-genai>=1.0.0
 upstash-redis
